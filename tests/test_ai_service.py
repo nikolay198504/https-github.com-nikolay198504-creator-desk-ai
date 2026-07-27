@@ -1,8 +1,23 @@
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    AuthenticationError,
+    RateLimitError,
+)
 
-from app.ai_service import AIInvalidResponseError, AIService, AIUnavailableError
+from app.ai_service import (
+    AIAuthenticationError,
+    AIInvalidResponseError,
+    AIQuotaError,
+    AIRateLimitError,
+    AIService,
+    AITimeoutError,
+    AIUnavailableError,
+)
 from app.schemas import LetterAnalysis, ReplyDraft
 from tests.factories import make_analysis
 
@@ -23,6 +38,11 @@ class FakeResponses:
 class FakeClient:
     def __init__(self, responses: list[object]) -> None:
         self.responses = FakeResponses(responses)
+
+
+def make_http_response(status_code: int) -> httpx.Response:
+    request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    return httpx.Response(status_code, request=request)
 
 
 @pytest.mark.asyncio
@@ -98,3 +118,77 @@ def test_unexpected_error_details_are_not_logged(caplog: pytest.LogCaptureFixtur
     assert isinstance(translated, AIUnavailableError)
     assert "private letter contents" not in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_wrong_api_key_is_translated_safely(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    error = AuthenticationError(
+        "invalid key sk-private-value",
+        response=make_http_response(401),
+        body={"code": "invalid_api_key"},
+    )
+    service = AIService(client=FakeClient([error]), model="test-model")
+
+    with pytest.raises(AIAuthenticationError) as caught:
+        await service.analyze_letter("Письмо")
+
+    assert "API-ключ" in caught.value.user_message
+    assert "sk-private-value" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_missing_quota_is_translated_safely() -> None:
+    error = RateLimitError(
+        "insufficient quota",
+        response=make_http_response(429),
+        body={"code": "insufficient_quota"},
+    )
+    service = AIService(client=FakeClient([error]), model="test-model")
+
+    with pytest.raises(AIQuotaError) as caught:
+        await service.analyze_letter("Письмо")
+
+    assert "баланс" in caught.value.user_message
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_is_translated_safely() -> None:
+    error = RateLimitError(
+        "too many requests",
+        response=make_http_response(429),
+        body={"code": "rate_limit_exceeded"},
+    )
+    service = AIService(client=FakeClient([error]), model="test-model")
+
+    with pytest.raises(AIRateLimitError) as caught:
+        await service.analyze_letter("Письмо")
+
+    assert "перегружен" in caught.value.user_message
+
+
+@pytest.mark.asyncio
+async def test_timeout_is_translated_safely() -> None:
+    request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    service = AIService(
+        client=FakeClient([APITimeoutError(request=request)]),
+        model="test-model",
+    )
+
+    with pytest.raises(AITimeoutError) as caught:
+        await service.analyze_letter("Письмо")
+
+    assert "не ответил вовремя" in caught.value.user_message
+
+
+@pytest.mark.asyncio
+async def test_network_error_is_translated_safely() -> None:
+    request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    error = APIConnectionError(message="network unavailable", request=request)
+    service = AIService(client=FakeClient([error]), model="test-model")
+
+    with pytest.raises(AIUnavailableError) as caught:
+        await service.analyze_letter("Письмо")
+
+    assert "временно недоступен" in caught.value.user_message

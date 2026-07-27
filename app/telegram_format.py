@@ -1,5 +1,6 @@
 """Safe Telegram formatting for decision cards and reply drafts."""
 
+from decimal import Decimal
 from html import escape
 
 from app.schemas import (
@@ -84,8 +85,8 @@ def _format_list(
     return "\n".join(lines)
 
 
-def _format_number(value: float) -> str:
-    if value.is_integer():
+def _format_number(value: Decimal) -> str:
+    if value == value.to_integral_value():
         return f"{int(value):,}".replace(",", " ")
     return f"{value:,.2f}".rstrip("0").rstrip(".").replace(",", " ")
 
@@ -241,4 +242,3 @@ def format_reply_draft(draft: ReplyDraft) -> str:
         "<i>Это только черновик. Сообщение не отправлено. "
         "Проверьте текст перед использованием.</i>"
     )
-

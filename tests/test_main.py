@@ -20,4 +20,4 @@ def test_application_uses_unwrapped_tokens_and_ai_service() -> None:
     assert application.bot.token == telegram_token
     assert application.bot_data["allowed_user_id"] == 123456789
     assert application.bot_data["ai_service"] is ai_service
-    assert len(application.handlers[0]) == 4
+    assert len(application.handlers[0]) == 6

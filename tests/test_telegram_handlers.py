@@ -5,7 +5,16 @@ import pytest
 
 from app.ai_service import AIInvalidResponseError
 from app.schemas import ReplyDraft
-from app.telegram_handlers import _is_allowed, prepare_reply, receive_letter
+from app.telegram_handlers import (
+    DRAFT_IN_PROGRESS_KEY,
+    DRAFT_REGENERATION_PENDING_KEY,
+    DRAFT_REQUEST_ATTEMPTED_KEY,
+    LAST_DRAFT_KEY,
+    _is_allowed,
+    prepare_reply,
+    receive_letter,
+    regenerate_reply,
+)
 from tests.factories import make_analysis
 
 
@@ -133,3 +142,147 @@ async def test_prepare_reply_only_displays_draft() -> None:
     status_message.edit_text.assert_awaited_once_with("Черновик готов.")
     rendered_message = query_message.reply_text.await_args_list[1].args[0]
     assert "Сообщение не отправлено" in rendered_message
+    assert isinstance(context.user_data[LAST_DRAFT_KEY], ReplyDraft)
+    assert context.user_data[DRAFT_IN_PROGRESS_KEY] is False
+    assert context.user_data[DRAFT_REQUEST_ATTEMPTED_KEY] is True
+
+
+@pytest.mark.asyncio
+async def test_fast_repeat_while_draft_is_in_progress_costs_nothing() -> None:
+    query_message = SimpleNamespace(reply_text=AsyncMock())
+    query = SimpleNamespace(answer=AsyncMock(), message=query_message)
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123),
+        effective_message=query_message,
+        callback_query=query,
+    )
+    ai_service = StubAIService()
+    context = _handler_context(ai_service)
+    context.user_data.update(
+        {
+            "last_letter_text": "Письмо",
+            "last_analysis": make_analysis(),
+            DRAFT_IN_PROGRESS_KEY: True,
+        }
+    )
+
+    await prepare_reply(update, context)
+
+    ai_service.create_reply_draft.assert_not_awaited()
+    query.answer.assert_awaited_once_with(
+        "Черновик уже готовится. Подождите.",
+        show_alert=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_second_prepare_requires_confirmation_without_api_call() -> None:
+    first_status = SimpleNamespace(edit_text=AsyncMock())
+    first_message = SimpleNamespace(
+        reply_text=AsyncMock(side_effect=[first_status, None])
+    )
+    first_query = SimpleNamespace(answer=AsyncMock(), message=first_message)
+    first_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123),
+        effective_message=first_message,
+        callback_query=first_query,
+    )
+    ai_service = StubAIService()
+    context = _handler_context(ai_service)
+    context.user_data.update(
+        {
+            "last_letter_text": "Письмо",
+            "last_analysis": make_analysis(),
+        }
+    )
+
+    await prepare_reply(first_update, context)
+
+    second_message = SimpleNamespace(reply_text=AsyncMock())
+    second_query = SimpleNamespace(answer=AsyncMock(), message=second_message)
+    second_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123),
+        effective_message=second_message,
+        callback_query=second_query,
+    )
+    await prepare_reply(second_update, context)
+
+    assert ai_service.create_reply_draft.await_count == 1
+    assert context.user_data[DRAFT_REGENERATION_PENDING_KEY] is True
+    confirmation_text = second_message.reply_text.await_args.args[0]
+    assert "платного AI-запроса" in confirmation_text
+    assert second_message.reply_text.await_args.kwargs["reply_markup"] is not None
+
+
+@pytest.mark.asyncio
+async def test_regeneration_confirmation_can_be_used_only_once() -> None:
+    status_message = SimpleNamespace(edit_text=AsyncMock())
+    query_message = SimpleNamespace(
+        reply_text=AsyncMock(side_effect=[status_message, None])
+    )
+    query = SimpleNamespace(
+        answer=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+        message=query_message,
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123),
+        effective_message=query_message,
+        callback_query=query,
+    )
+    ai_service = StubAIService()
+    context = _handler_context(ai_service)
+    context.user_data.update(
+        {
+            "last_letter_text": "Письмо",
+            "last_analysis": make_analysis(),
+            LAST_DRAFT_KEY: ReplyDraft(text="Первый вариант"),
+            DRAFT_REGENERATION_PENDING_KEY: True,
+        }
+    )
+
+    await regenerate_reply(update, context)
+    await regenerate_reply(update, context)
+
+    assert ai_service.create_reply_draft.await_count == 1
+    assert context.user_data[DRAFT_REGENERATION_PENDING_KEY] is False
+    query.edit_message_reply_markup.assert_awaited_once_with(reply_markup=None)
+    assert query.answer.await_args_list[-1].kwargs["show_alert"] is True
+
+
+@pytest.mark.asyncio
+async def test_failed_draft_attempt_also_requires_confirmation() -> None:
+    failed_status = SimpleNamespace(edit_text=AsyncMock())
+    first_message = SimpleNamespace(reply_text=AsyncMock(return_value=failed_status))
+    first_query = SimpleNamespace(answer=AsyncMock(), message=first_message)
+    first_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123),
+        effective_message=first_message,
+        callback_query=first_query,
+    )
+    ai_service = StubAIService()
+    ai_service.create_reply_draft.side_effect = AIInvalidResponseError()
+    context = _handler_context(ai_service)
+    context.user_data.update(
+        {
+            "last_letter_text": "Письмо",
+            "last_analysis": make_analysis(),
+        }
+    )
+
+    await prepare_reply(first_update, context)
+
+    second_message = SimpleNamespace(reply_text=AsyncMock())
+    second_query = SimpleNamespace(answer=AsyncMock(), message=second_message)
+    second_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123),
+        effective_message=second_message,
+        callback_query=second_query,
+    )
+    await prepare_reply(second_update, context)
+
+    assert ai_service.create_reply_draft.await_count == 1
+    assert context.user_data[DRAFT_REQUEST_ATTEMPTED_KEY] is True
+    assert context.user_data[DRAFT_REGENERATION_PENDING_KEY] is True
+    confirmation_text = second_message.reply_text.await_args.args[0]
+    assert "уже выполнялся" in confirmation_text

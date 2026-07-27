@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 from pydantic import ValidationError
 
@@ -26,7 +28,7 @@ def test_letter_input_rejects_empty_text() -> None:
 def test_complete_analysis_passes_validation() -> None:
     analysis = make_analysis()
 
-    assert analysis.budget.amount_min == 80_000
+    assert analysis.budget.amount_min == Decimal("80000")
     assert analysis.contact.brand_name == "Fashion Brand"
     assert analysis.missing_conditions == [
         "Условия оплаты",
@@ -65,6 +67,14 @@ def test_budget_rejects_negative_amount() -> None:
             currency="RUB",
             raw_text="-1 рубль",
         )
+
+
+def test_contact_rejects_invalid_email() -> None:
+    data = make_analysis().model_dump()
+    data["contact"]["email"] = "not-an-email"
+
+    with pytest.raises(ValidationError):
+        LetterAnalysis.model_validate(data)
 
 
 def test_risk_requires_non_empty_evidence() -> None:
@@ -109,3 +119,20 @@ def test_ai_schema_requires_every_declared_field() -> None:
                 assert_required_fields(value)
 
     assert_required_fields(schema)
+
+
+def test_email_and_decimal_schema_use_supported_json_schema_shapes() -> None:
+    schema = LetterAnalysis.model_json_schema()
+    definitions = schema["$defs"]
+
+    email_variants = definitions["BrandContact"]["properties"]["email"]["anyOf"]
+    assert {"type": "string", "format": "email"} in email_variants
+    assert {"type": "null"} in email_variants
+
+    amount_variants = definitions["BudgetInfo"]["properties"]["amount_min"]["anyOf"]
+    assert {"type": "number"} in amount_variants
+    assert {"type": "null"} in amount_variants
+    assert any(
+        item.get("type") == "string" and "pattern" in item
+        for item in amount_variants
+    )

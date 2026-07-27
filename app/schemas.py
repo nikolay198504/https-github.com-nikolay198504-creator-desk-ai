@@ -1,8 +1,9 @@
 """Validated data contracts for letters, analysis, and reply drafts."""
 
+from decimal import Decimal
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class SchemaModel(BaseModel):
@@ -83,20 +84,20 @@ class BrandContact(SchemaModel):
     brand_name: str | None
     contact_name: str | None
     contact_role: str | None
-    email: str | None
+    email: EmailStr | None
 
 
 class BudgetInfo(SchemaModel):
     """Exact amount or range without inventing missing numbers."""
 
-    amount_min: float | None
-    amount_max: float | None
+    amount_min: Decimal | None
+    amount_max: Decimal | None
     currency: str | None
     raw_text: str | None
 
     @field_validator("amount_min", "amount_max")
     @classmethod
-    def reject_negative_amounts(cls, value: float | None) -> float | None:
+    def reject_negative_amounts(cls, value: Decimal | None) -> Decimal | None:
         if value is not None and value < 0:
             raise ValueError("Бюджет не может быть отрицательным")
         return value
@@ -199,4 +200,3 @@ class ReplyDraft(SchemaModel):
         if not value.strip():
             raise ValueError("Черновик ответа не может быть пустым")
         return value
-
