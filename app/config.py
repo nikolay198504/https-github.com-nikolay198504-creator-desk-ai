@@ -18,6 +18,8 @@ class Settings(BaseSettings):
 
     telegram_bot_token: SecretStr = Field(min_length=20)
     telegram_allowed_user_id: int = Field(gt=0)
+    openai_api_key: SecretStr = Field(min_length=20)
+    openai_model: str = Field(default="gpt-4o-mini", min_length=1)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
 

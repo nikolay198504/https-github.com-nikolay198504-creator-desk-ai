@@ -1,4 +1,4 @@
-"""Telegram commands and message handlers for stage 1."""
+"""Telegram commands and handlers for AI analysis and reply drafting."""
 
 import logging
 
@@ -13,18 +13,24 @@ from telegram.ext import (
     filters,
 )
 
-from app.schemas import LetterInput, build_demo_analysis
-from app.telegram_format import format_offer_card
+from app.ai_service import AIService, AIServiceError
+from app.schemas import LetterAnalysis, LetterInput
+from app.telegram_format import format_offer_messages, format_reply_draft
 
 logger = logging.getLogger(__name__)
 
 ADD_LETTER_CALLBACK = "add_letter"
+PREPARE_REPLY_CALLBACK = "prepare_reply"
 
 
 def _is_allowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user = update.effective_user
     allowed_user_id = context.application.bot_data["allowed_user_id"]
     return user is not None and user.id == allowed_user_id
+
+
+def _get_ai_service(context: ContextTypes.DEFAULT_TYPE) -> AIService:
+    return context.application.bot_data["ai_service"]
 
 
 async def _deny_access(update: Update) -> None:
@@ -36,7 +42,7 @@ async def _deny_access(update: Update) -> None:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show the stage-1 welcome message."""
+    """Show the welcome message and letter input button."""
     if not _is_allowed(update, context):
         await _deny_access(update)
         return
@@ -45,9 +51,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         [[InlineKeyboardButton("Добавить тестовое письмо", callback_data=ADD_LETTER_CALLBACK)]]
     )
     await update.effective_message.reply_text(
-        "CreatorDesk AI готов к тестированию.\n\n"
-        "Нажмите кнопку и вставьте текст письма. На этом этапе бот покажет "
-        "демонстрационную карточку без обращения к AI.",
+        "CreatorDesk AI готов к анализу.\n\n"
+        "Нажмите кнопку и вставьте текст коммерческого предложения. "
+        "AI выделит условия, пробелы, риски и вопросы для бренда.",
         reply_markup=keyboard,
     )
 
@@ -68,7 +74,7 @@ async def request_letter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def receive_letter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Validate a manually submitted letter and return a demo card."""
+    """Validate and analyze a manually submitted letter."""
     if not _is_allowed(update, context):
         await _deny_access(update)
         return
@@ -80,7 +86,7 @@ async def receive_letter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     try:
-        LetterInput(text=update.effective_message.text)
+        letter = LetterInput(text=update.effective_message.text)
     except ValidationError:
         await update.effective_message.reply_text(
             "Не удалось принять письмо. Проверьте, что текст не пустой "
@@ -88,16 +94,73 @@ async def receive_letter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         return
 
+    status_message = await update.effective_message.reply_text(
+        "Анализирую условия предложения…"
+    )
+
+    try:
+        analysis = await _get_ai_service(context).analyze_letter(letter.text)
+    except AIServiceError as error:
+        await status_message.edit_text(error.user_message)
+        return
+
     context.user_data["awaiting_letter"] = False
-    card = format_offer_card(build_demo_analysis(), demo=True)
-    await update.effective_message.reply_text(card, parse_mode=ParseMode.HTML)
+    context.user_data["last_letter_text"] = letter.text
+    context.user_data["last_analysis"] = analysis
+    await status_message.edit_text("Анализ готов.")
+
+    messages = format_offer_messages(analysis)
+    reply_keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Подготовить ответ", callback_data=PREPARE_REPLY_CALLBACK)]]
+    )
+    for index, message in enumerate(messages):
+        await update.effective_message.reply_text(
+            message,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_keyboard if index == len(messages) - 1 else None,
+        )
+
+
+async def prepare_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Generate and show a draft without sending it to the brand."""
+    if not _is_allowed(update, context):
+        await _deny_access(update)
+        return
+
+    query = update.callback_query
+    await query.answer()
+
+    letter_text = context.user_data.get("last_letter_text")
+    analysis = context.user_data.get("last_analysis")
+    if not letter_text or not isinstance(analysis, LetterAnalysis):
+        await query.message.reply_text(
+            "Нет доступного анализа. Добавьте письмо заново через /start."
+        )
+        return
+
+    status_message = await query.message.reply_text("Готовлю безопасный черновик…")
+    try:
+        draft = await _get_ai_service(context).create_reply_draft(
+            letter_text,
+            analysis,
+        )
+    except AIServiceError as error:
+        await status_message.edit_text(error.user_message)
+        return
+
+    await status_message.edit_text("Черновик готов.")
+    await query.message.reply_text(
+        format_reply_draft(draft),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 def build_handlers() -> list:
-    """Return all handlers registered by the stage-1 application."""
+    """Return all handlers registered by the application."""
     return [
         CommandHandler("start", start),
         CallbackQueryHandler(request_letter, pattern=f"^{ADD_LETTER_CALLBACK}$"),
+        CallbackQueryHandler(prepare_reply, pattern=f"^{PREPARE_REPLY_CALLBACK}$"),
         MessageHandler(filters.TEXT & ~filters.COMMAND, receive_letter),
     ]
 
